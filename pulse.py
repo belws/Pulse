@@ -4,10 +4,13 @@ import math
 import sys
 import time
 import tkinter as tk
+import winsound
 from ctypes.wintypes import POINT
 from pathlib import Path
 
-VERSION = "0.3.0-alpha"
+import respawn
+
+VERSION = "0.3.3-alpha"
 if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
     raise SystemExit("Pulse requires 64-bit Windows and 64-bit Python.")
 u = c.WinDLL("user32", use_last_error=True)
@@ -212,6 +215,12 @@ def glide(x, y):
         raise RuntimeError("Target moved. Check your recorded positions.")
 
 
+units = {"ms": 0.001, "s": 1, "min": 60, "h": 3600}
+start_value, start_unit = "0", "s"
+countdown = False
+watch = None
+detect = tk.BooleanVar(value=False)
+alert = tk.BooleanVar(value=False)
 motion = None
 slide_ms, wait_ms = "350", "150"
 delay, limit = "100", "0"
@@ -236,6 +245,11 @@ try:
             if len(r) == 3 and all(type(v) == int for v in r) and r[2] > 0
         ]
         advanced = bool(saved.get("advanced"))
+        detect.set(saved.get("death_detection") is True)
+        alert.set(saved.get("death_alert") is True)
+        start_value = saved.get("start_in", "0")
+        if saved.get("start_unit") in units:
+            start_unit = saved["start_unit"]
         slide_ms, wait_ms = saved.get("slide", "350"), saved.get("wait", "150")
 except (OSError, ValueError, TypeError, KeyError):
     pass
@@ -257,6 +271,10 @@ def save():
                     "advanced": advanced,
                     "slide": slide.get(),
                     "wait": wait.get(),
+                    "start_in": start_in.get(),
+                    "start_unit": unit.get(),
+                    "death_detection": detect.get(),
+                    "death_alert": alert.get(),
                 }
             )
         )
@@ -266,7 +284,7 @@ def save():
 
 def status(s):
     badge.config(text="●  " + s, fg=mint if running else muted)
-    counter.config(text=f"{count:,} presses")
+    counter.config(text="1 press" if count == 1 else f"{count:,} presses")
     if advanced and not running:
         draw()
     go.config(bg=field if running else mint)
@@ -279,7 +297,9 @@ def status(s):
 
 
 def stop(reason="Stopped"):
-    global running, capture, motion
+    global running, capture, motion, countdown, watch
+    watch = None
+    countdown = False
     motion = None
     running = False
     capture = None
@@ -292,12 +312,49 @@ def stop(reason="Stopped"):
         if advanced
         else "Clicks follow the pointer. Keys go to the active window."
     )
+    sync_alert()
     status(reason)
+
+
+def monitor():
+    """Return True when the current tick must send no inputs."""
+    global motion
+    now = time.monotonic()
+    try:
+        if watch.window is None:
+            watch.window = respawn.game_window()
+            if not watch.window:
+                if now < watch.focus_deadline:
+                    note.config(text="Focus Roblox to begin. No inputs sent.")
+                    return True
+                raise RuntimeError("Focus Roblox and use the start key.")
+        if respawn.game_window() != watch.window:
+            raise RuntimeError("Roblox lost focus. Playback stopped.")
+        if now >= watch.next_sample:
+            watch.next_sample = now + 0.125
+            paused = watch.paused
+            if watch.update(respawn.capture(watch.window), now):
+                stop("Respawn detected")
+                note.config(text="Respawn shield confirmed. Playback stopped.")
+                if alert.get():
+                    winsound.MessageBeep()
+                return True
+            if watch.paused:
+                motion = None
+                status("Checking")
+                note.config(text="Scene changed. Checking for a respawn shield…")
+            elif paused:
+                status("Running")
+        return watch.paused
+    except (RuntimeError, OSError) as exc:
+        stop("Stopped")
+        note.config(text=str(exc))
+        return True
 
 
 def start():
     global running, count, due, period, total, index, remaining
-    global duration, settle, progress
+    global duration, settle, progress, countdown, watch
     if running or capture is not None:
         return
     try:
@@ -308,7 +365,15 @@ def start():
     except ValueError:
         note.config(text="Enter at least 10 ms and a whole repeat count of 0 or more.")
         return
+    seconds = 0
     if advanced:
+        try:
+            seconds = float(start_in.get().replace(",", ".")) * units[unit.get()]
+            if not math.isfinite(seconds) or seconds < 0:
+                raise ValueError
+        except ValueError:
+            note.config(text="Start in must be zero or a positive number.")
+            return
         try:
             duration = int(slide.get()) / 1000
             settle = int(wait.get()) / 1000
@@ -329,11 +394,32 @@ def start():
     running = True
     count = 0
     progress = f"Position 1   •   0 / {points[0][2]} sent" if advanced else ""
-    due = time.monotonic() + 0.4
+    countdown = seconds > 0
+    due = time.monotonic() + (seconds if countdown else 0.4)
+    if advanced and detect.get():
+        watch = respawn.Detector()
+        watch.window = None
+        watch.focus_deadline = due + 8
+        watch.next_sample = due
     for w in [ms, times, go, *controls, *binds]:
         w.config(state="disabled")
     note.config(text=f"Press {name(keys[2])} to stop from any window.")
-    status("Running")
+    status("Scheduled" if countdown else "Running")
+    if countdown:
+        show_time_left()
+
+
+def show_time_left():
+    left = max(0, due - time.monotonic())
+    if left < 60:
+        display = f"{left:.1f} s"
+    else:
+        hours, remainder = divmod(math.ceil(left), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        display = f"{hours:02}:{minutes:02}:{seconds:02}"
+    text = f"Starting in {display}   •   {name(keys[2])} to cancel"
+    if note["text"] != text:
+        note.config(text=text)
 
 
 def bind(i):
@@ -361,7 +447,7 @@ def held(codes):
 
 def tick():
     """Poll bindings and advance playback by at most one press."""
-    global previous, due, count, index, remaining, motion, progress
+    global previous, due, count, index, remaining, motion, progress, countdown
     down = held(range(1, 255) if capture is not None else keys[1:])
     fresh = down - previous
     previous = down
@@ -386,19 +472,38 @@ def tick():
         record()
     elif keys[1] in fresh:
         start()
+    elif countdown and time.monotonic() < due:
+        show_time_left()
+    elif (
+        running
+        and watch is not None
+        and (watch.window or time.monotonic() >= due)
+        and monitor()
+    ):
+        countdown = False
     elif running and time.monotonic() >= due:
+        countdown = False
         try:
             if advanced:
                 if motion is None:
                     if remaining == points[index][2]:
                         progress = f"Position {index + 1}   •   0 / {remaining} sent"
                         select(index)
+                    if watch and target(*points[index][:2]) != watch.window:
+                        raise RuntimeError(
+                            "Target outside Roblox. Check your positions."
+                        )
                     motion = glide(*points[index][:2])
                 if next(motion, True) is not True:
                     root.after(7, tick)
                     return
                 motion = None
                 due = time.monotonic()
+            if watch and (
+                respawn.game_window() != watch.window
+                or target(*points[index][:2]) != watch.window
+            ):
+                raise RuntimeError("Keep the target inside the visible Roblox window.")
             tap(keys[0])
         except RuntimeError as err:
             stop("Blocked")
@@ -436,10 +541,10 @@ def mode(value):
         hide_targets()
     advanced = value
     for i, w in enumerate(tabs):
-        w.config(bg=field if i == value else bg, fg=ink if i == value else muted)
+        w.config(bg="#30392b" if i == value else bg, fg=mint if i == value else muted)
     repeat_label.config(text="Loops" if value else "Repeats")
     if value:
-        area.pack(side="left", fill="both", expand=True, padx=(2, 0))
+        area.pack(side="left", fill="both", expand=True, padx=(10, 0))
         extras.pack(fill="x")
         motionbox.pack(fill="x")
     else:
@@ -489,7 +594,7 @@ def setting(p, title):
 def number(p, title, v, unit="ms"):
     caption, g = setting(p, title)
     e = entry(g, v)
-    label(g, unit, 9, muted, side="left").config(width=3)
+    label(g, unit, 9, muted, side="left").config(width=7, anchor="w")
     return caption, e
 
 
@@ -508,17 +613,96 @@ extras = tk.Frame(card, bg=panel)
 keyrow(extras, "Add position", 3)
 timing = frame(left, padx=16, pady=(0, 12))
 rule(timing)
-section(timing, "TIMING")
+section(timing, "PLAYBACK")
 _, ms = number(timing, "Interval", delay)
 repeat_label, times = number(timing, "Loops", limit, "×")
-label(timing, "Set to 0 for continuous playback", 9, muted, anchor="w", pady=(0, 6))
+label(timing, "0 = continuous", 9, muted, anchor="e", pady=(0, 4))
 motionbox = tk.Frame(timing, bg=panel)
-_, slide = number(motionbox, "Glide", slide_ms)
-_, wait = number(motionbox, "After arrival", wait_ms)
+_, start_group = setting(motionbox, "Start in")
+start_in = entry(start_group, start_value)
+unit = tk.StringVar(value=start_unit)
+unit_menu = tk.OptionMenu(start_group, unit, *units)
+unit_menu.configure(
+    width=3,
+    font=("Segoe UI", 9),
+    relief="flat",
+    bg=field,
+    fg=ink,
+    activebackground=mint,
+    activeforeground=bg,
+    bd=0,
+    highlightthickness=0,
+    cursor="hand2",
+)
+unit_menu["menu"].configure(
+    bg=field, fg=ink, activebackground=mint, activeforeground=bg
+)
+unit_menu.pack(side="left")
+
 area = tk.Frame(body, bg=panel)
 inner = frame(area, padx=16, pady=12)
 titlebar = frame(inner)
 label(titlebar, "Positions", 13, ink, True, side="left")
+
+
+def sync_alert():
+    sound_check.configure(
+        state="normal" if detect.get() and not running else "disabled",
+        disabledforeground="#797d84",
+    )
+
+
+def check(p, title, var):
+    w = tk.Checkbutton(
+        p,
+        text=title,
+        variable=var,
+        bg=panel,
+        fg=ink,
+        selectcolor=field,
+        activebackground=panel,
+        activeforeground=mint,
+        font=("Segoe UI", 10),
+        cursor="hand2",
+        highlightthickness=0,
+    )
+    w.pack(side="left")
+    return w
+
+
+game = frame(motionbox, pady=(12, 0))
+rule(game)
+game_title = frame(game, pady=(8, 4))
+label(game_title, "ROBLOX", 9, muted, True, side="left")
+guard = frame(game)
+guard_check = check(guard, "Death detection", detect)
+hint = label(game_title, " ? ", 10, mint, True, side="right")
+hint.config(cursor="question_arrow")
+tip = tk.Toplevel(root)
+tip.withdraw()
+tip.overrideredirect(True)
+tip.attributes("-topmost", True)
+tk.Label(
+    tip,
+    text="Roblox only • Super Power Training Simulator\nExperimental. Other games may be added on request.\nKeep Roblox visible and focused. Stops on a confirmed respawn shield.",
+    justify="left",
+    bg=field,
+    fg=ink,
+    padx=12,
+    pady=10,
+).pack()
+
+
+def show_hint(e):
+    tip.geometry(f"+{e.x_root + 12}+{e.y_root + 12}")
+    tip.deiconify()
+
+
+hint.bind("<Enter>", show_hint)
+hint.bind("<Leave>", lambda e: tip.withdraw())
+alerts = frame(game)
+sound_check = check(alerts, "Play sound on death", alert)
+guard_check.configure(command=sync_alert)
 markers = []
 drag = None
 u.SetWindowPos.argtypes = [
@@ -634,16 +818,20 @@ def show_targets():
 
 
 show = button(titlebar, "Show targets", show_targets, 12)
+show.pack_configure(side="right", padx=(14, 0))
 summary = label(titlebar, "", 9, muted, side="right")
-chart = tk.Canvas(inner, width=410, height=128, bg=bg, highlightthickness=0)
+chart = tk.Canvas(inner, width=410, height=148, bg=bg, highlightthickness=0)
 chart.pack(fill="x", pady=(9, 10))
 
 
 def draw(event=None):
     chart.delete("all")
     w = max(410, chart.winfo_width())
-    h = 128
-    summary.config(text=f"{sum(p[2] for p in points)} presses / loop")
+    h = 148
+    total_presses = sum(p[2] for p in points)
+    summary.config(
+        text=f"{total_presses} {'press' if total_presses == 1 else 'presses'} per loop"
+    )
     for x in range(10, w, 16):
         for y in range(8, h, 16):
             chart.create_line(x, y, x + 2, y, fill="#36383b")
@@ -818,7 +1006,25 @@ lst.bind("<Button-1>", lambda e: "break" if running else None)
 refresh(0)
 if points:
     load_count(None)
+travel = frame(inner, pady=(14, 0))
+rule(travel)
+section(travel, "POINTER TIMING")
+pair = frame(travel)
+for title, value in [("Glide", slide_ms), ("After arrival", wait_ms)]:
+    group = tk.Frame(pair, bg=panel)
+    group.pack(side="left" if title == "Glide" else "right")
+    label(group, title, side="left", padx=(0, 6))
+    editor = entry(group, value)
+    label(group, "ms", 9, muted, side="left")
+    if title == "Glide":
+        slide = editor
+    else:
+        wait = editor
 controls = [
+    guard_check,
+    sound_check,
+    start_in,
+    unit_menu,
     show,
     *tabs,
     slide,
@@ -827,13 +1033,14 @@ controls = [
     button(row, "Apply", lambda: edit("update"), 9),
     button(row, "↑", lambda: edit(-1), 4),
     button(row, "↓", lambda: edit(1), 4),
-    button(row, "Remove", lambda: edit("remove"), 10),
+    button(row, "Remove", lambda: edit("remove"), 12),
 ]
 amount.bind("<Return>", lambda e: edit("update") if not running else None)
 note = label(root, "", 10, muted, pady=11, padx=16)
 foot = frame(root, bg, padx=14, pady=(0, 16))
 go = button(foot, "▶   Start", start, 14, mint)
-halt = button(foot, "■   Stop", stop, 12)
+halt = button(foot, "■   Stop", stop, 14)
+halt.configure(activebackground="#ffac98")
 counter = label(foot, "", 11, ink, True, side="right", padx=6)
 mode(advanced)
 root.protocol("WM_DELETE_WINDOW", lambda: (save(), root.destroy()))
