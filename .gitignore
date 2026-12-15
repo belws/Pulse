@@ -1,0 +1,9 @@
+*.exe
+*.spec
+/settings.json
+/build/
+/dist/
+.venv/
+__pycache__/
+.ruff_cache/
+Thumbs.db
