@@ -9,8 +9,9 @@ from ctypes.wintypes import POINT
 from pathlib import Path
 
 import respawn
+import roblox_window as rw
 
-VERSION = "0.3.3-alpha"
+VERSION = "0.4.0-alpha"
 if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
     raise SystemExit("Pulse requires 64-bit Windows and 64-bit Python.")
 u = c.WinDLL("user32", use_last_error=True)
@@ -219,6 +220,15 @@ units = {"ms": 0.001, "s": 1, "min": 60, "h": 3600}
 start_value, start_unit = "0", "s"
 countdown = False
 watch = None
+session = None
+focus_message = ""
+settings_open = False
+options = {
+    key: tk.BooleanVar(value=False) for key in ("auto", "relative", "pause", "close")
+}
+desktop_points = points
+game_points = []
+marker_box = None
 detect = tk.BooleanVar(value=False)
 alert = tk.BooleanVar(value=False)
 motion = None
@@ -244,6 +254,16 @@ try:
             for r in saved.get("points", [])
             if len(r) == 3 and all(type(v) == int for v in r) and r[2] > 0
         ]
+        desktop_points = points
+        for key, var in options.items():
+            var.set(saved.get("roblox", {}).get(key) is True)
+        game_points = [
+            list(r)
+            for r in saved.get("game_points", [])
+            if len(r) == 3 and all(type(v) == int for v in r) and r[2] > 0
+        ]
+        if options["relative"].get():
+            points = game_points
         advanced = bool(saved.get("advanced"))
         detect.set(saved.get("death_detection") is True)
         alert.set(saved.get("death_alert") is True)
@@ -267,7 +287,9 @@ def save():
                     "keys": keys,
                     "ms": ms.get(),
                     "limit": times.get(),
-                    "points": points,
+                    "points": desktop_points,
+                    "game_points": game_points,
+                    "roblox": {key: var.get() for key, var in options.items()},
                     "advanced": advanced,
                     "slide": slide.get(),
                     "wait": wait.get(),
@@ -297,7 +319,9 @@ def status(s):
 
 
 def stop(reason="Stopped"):
-    global running, capture, motion, countdown, watch
+    global running, capture, motion, countdown, watch, session, focus_message
+    session = None
+    focus_message = ""
     watch = None
     countdown = False
     motion = None
@@ -352,7 +376,50 @@ def monitor():
         return True
 
 
+def game_enabled():
+    return any(options[k].get() for k in ("auto", "pause", "close")) or (
+        advanced and options["relative"].get()
+    )
+
+
+def check_focus():
+    global motion, focus_message, due
+    try:
+        message = session.poll() or ""
+    except RuntimeError as err:
+        stop("Stopped")
+        note.config(text=str(err))
+        return True
+    if message:
+        motion = None
+        if message != focus_message:
+            focus_message = message
+            status("Paused")
+            note.config(text=message)
+        return True
+    if focus_message:
+        focus_message = ""
+        status("Running")
+        if not advanced:
+            note.config(text=f"Press {name(keys[2])} to stop.")
+        due = max(due, time.monotonic())
+    return False
+
+
+def screen_point(i, box):
+    x, y = points[i][:2]
+    if options["relative"].get():
+        x += box[0]
+        y += box[1]
+    if box and not rw.inside(box, (x, y)):
+        raise RuntimeError("Position outside Roblox. Check your targets.")
+    return x, y
+
+
 def start():
+    global session
+    if settings_open:
+        return
     global running, count, due, period, total, index, remaining
     global duration, settle, progress, countdown, watch
     if running or capture is not None:
@@ -388,6 +455,14 @@ def start():
         index = 0
         remaining = points[0][2]
         total *= sum(pt[2] for pt in points)
+    if game_enabled():
+        try:
+            session = rw.Session(
+                options["auto"].get(), options["pause"].get(), options["close"].get()
+            )
+        except RuntimeError as err:
+            note.config(text=str(err))
+            return
     hide_targets()
     save()
     root.focus_set()
@@ -447,7 +522,7 @@ def held(codes):
 
 def tick():
     """Poll bindings and advance playback by at most one press."""
-    global previous, due, count, index, remaining, motion, progress, countdown
+    global previous, due, count, index, remaining, motion, progress, countdown, session
     down = held(range(1, 255) if capture is not None else keys[1:])
     fresh = down - previous
     previous = down
@@ -466,6 +541,22 @@ def tick():
     elif keys[2] in down:
         if running:
             stop()
+    elif settings_open:
+        pass
+    elif running and session and rw.pid(session.window) != session.process:
+        if session.close:
+            stop("Stopped")
+            note.config(text="Roblox closed. Playback stopped.")
+        elif keys[1] in fresh:
+            try:
+                session = rw.Session(session.auto, session.pause, session.close)
+                if watch:
+                    watch.window = None
+            except RuntimeError:
+                stop("Stopped")
+                note.config(text="Open Roblox first.")
+        else:
+            check_focus()
     elif drag is not None:
         pass
     elif advanced and not running and keys[3] in fresh:
@@ -476,6 +567,11 @@ def tick():
         show_time_left()
     elif (
         running
+        and session
+        and (session.active or time.monotonic() >= due)
+        and check_focus()
+    ) or (
+        running
         and watch is not None
         and (watch.window or time.monotonic() >= due)
         and monitor()
@@ -485,25 +581,47 @@ def tick():
         countdown = False
         try:
             if advanced:
+                xy = screen_point(index, session.box if session else None)
+                if session and target(*xy) != session.window:
+                    raise RuntimeError(
+                        "Keep the target inside the visible Roblox window."
+                    )
                 if motion is None:
                     if remaining == points[index][2]:
                         progress = f"Position {index + 1}   •   0 / {remaining} sent"
                         select(index)
-                    if watch and target(*points[index][:2]) != watch.window:
+                    if watch and target(*xy) != watch.window:
                         raise RuntimeError(
                             "Target outside Roblox. Check your positions."
                         )
-                    motion = glide(*points[index][:2])
+                    motion = glide(*xy)
                 if next(motion, True) is not True:
                     root.after(7, tick)
                     return
                 motion = None
                 due = time.monotonic()
             if watch and (
-                respawn.game_window() != watch.window
-                or target(*points[index][:2]) != watch.window
+                respawn.game_window() != watch.window or target(*xy) != watch.window
             ):
                 raise RuntimeError("Keep the target inside the visible Roblox window.")
+            if session:
+                if (
+                    u.GetForegroundWindow() != session.window
+                    or rw.bounds(session.window) != session.box
+                ):
+                    motion = None
+                    root.after(10, tick)
+                    return
+                if keys[0] in mouse:
+                    here = cursor()
+                    if (
+                        not here
+                        or not rw.inside(session.box, here)
+                        or target(*here) != session.window
+                    ):
+                        raise RuntimeError(
+                            "Move the pointer inside Roblox before clicking."
+                        )
             tap(keys[0])
         except RuntimeError as err:
             stop("Blocked")
@@ -535,13 +653,56 @@ def rule(p):
     frame(p, field).configure(height=1)
 
 
+def preferences():
+    global settings_open
+    hide_targets()
+    stop("Idle")
+    settings_open = True
+    body.pack_forget()
+    foot.pack_forget()
+    prefs.pack(fill="both", padx=16, before=note)
+    for i, w in enumerate(tabs):
+        w.config(bg="#30392b" if i == 2 else bg, fg=mint if i == 2 else muted)
+    note.config(text="Saved automatically. Choose Simple or Advanced to play.")
+
+
+def update_options():
+    global points
+    if options["relative"].get():
+        if points is desktop_points and not game_points and desktop_points:
+            try:
+                box = rw.bounds(rw.find())
+                if all(rw.inside(box, p) for p in desktop_points):
+                    game_points.extend(
+                        [[x - box[0], y - box[1], n] for x, y, n in desktop_points]
+                    )
+                    note.config(text="Copied your positions relative to Roblox.")
+                else:
+                    note.config(text="Record new positions inside Roblox in Advanced.")
+            except RuntimeError:
+                note.config(text="Open Roblox to record new window positions.")
+        points = game_points
+    else:
+        points = desktop_points
+    refresh(0)
+    save()
+
+
 def mode(value):
-    global advanced
+    global advanced, settings_open
+    if settings_open:
+        settings_open = False
+        prefs.pack_forget()
+        body.pack(fill="x", padx=16, before=note)
+        foot.pack(fill="x", padx=14, pady=(0, 16))
     if not value:
         hide_targets()
     advanced = value
     for i, w in enumerate(tabs):
         w.config(bg="#30392b" if i == value else bg, fg=mint if i == value else muted)
+    positions_title.config(
+        text="Roblox positions" if options["relative"].get() else "Positions"
+    )
     repeat_label.config(text="Loops" if value else "Repeats")
     if value:
         area.pack(side="left", fill="both", expand=True, padx=(10, 0))
@@ -571,6 +732,7 @@ label(head, "Pulse", 17, ink, True, side="left", padx=(6, 22))
 tabs = [
     button(head, "Simple", lambda: mode(False), 9),
     button(head, "Advanced", lambda: mode(True), 11),
+    button(head, "Settings", preferences, 10),
 ]
 badge = label(head, "", 10, muted, True, side="right", padx=(16, 0))
 body = frame(root, bg, padx=16)
@@ -642,7 +804,7 @@ unit_menu.pack(side="left")
 area = tk.Frame(body, bg=panel)
 inner = frame(area, padx=16, pady=12)
 titlebar = frame(inner)
-label(titlebar, "Positions", 13, ink, True, side="left")
+positions_title = label(titlebar, "Positions", 13, ink, True, side="left")
 
 
 def sync_alert():
@@ -728,7 +890,7 @@ def hide_targets(event=None):
 
 
 def position_marker(i):
-    x, y, _ = points[i]
+    x, y = screen_point(i, marker_box)
     win = markers[i]
     handle = u.GetAncestor(win.winfo_id(), 2)
     u.SetWindowPos(handle, -1, x - 40, y - 40, 81, 81, 0x10)
@@ -739,7 +901,8 @@ def begin_drag(e, i):
     if running or capture is not None:
         return
     select(i)
-    drag = (i, e.x_root - points[i][0], e.y_root - points[i][1])
+    x, y = screen_point(i, marker_box)
+    drag = (i, e.x_root - x, e.y_root - y)
     e.widget.grab_set()
 
 
@@ -750,6 +913,10 @@ def move_marker(e):
     left, top, w, h = [u.GetSystemMetrics(k) for k in range(76, 80)]
     x = max(left, min(left + w - 1, e.x_root - dx))
     y = max(top, min(top + h - 1, e.y_root - dy))
+    if marker_box:
+        left, top, w, h = marker_box
+        x = max(0, min(w - 1, x - left))
+        y = max(0, min(h - 1, y - top))
     points[i][:2] = [x, y]
     position_marker(i)
     lst.item(str(i), values=(f"{i + 1:02}", x, y, points[i][2]))
@@ -777,6 +944,14 @@ def show_targets():
         return
     if not points:
         note.config(text=f"Press {name(keys[3])} to record a position first.")
+        return
+    global marker_box
+    try:
+        marker_box = rw.bounds(rw.find()) if options["relative"].get() else None
+        for j in range(len(points)):
+            screen_point(j, marker_box)
+    except RuntimeError as err:
+        note.config(text=str(err))
         return
     show.config(text="Hide targets", bg=mint, fg=bg)
     for i, pt in enumerate(points):
@@ -965,6 +1140,16 @@ def record():
     xy = cursor()
     n = quantity()
     if xy and n:
+        if options["relative"].get():
+            try:
+                hwnd = rw.find()
+                box = rw.bounds(hwnd)
+                if not rw.inside(box, xy) or target(*xy) != hwnd:
+                    raise RuntimeError("Hover inside Roblox to record a position.")
+                xy = (xy[0] - box[0], xy[1] - box[1])
+            except RuntimeError as err:
+                note.config(text=str(err))
+                return
         points.append([*xy, n])
         refresh(len(points) - 1)
         save()
@@ -1042,6 +1227,44 @@ go = button(foot, "▶   Start", start, 14, mint)
 halt = button(foot, "■   Stop", stop, 14)
 halt.configure(activebackground="#ffac98")
 counter = label(foot, "", 11, ink, True, side="right", padx=6)
+prefs = tk.Frame(root, bg=panel)
+settings_card = frame(prefs, padx=20, pady=16)
+label(settings_card, "Roblox", 15, ink, True, anchor="w")
+label(
+    settings_card,
+    "Uses your desktop mouse and keyboard during playback.",
+    10,
+    muted,
+    anchor="w",
+    pady=(3, 14),
+)
+for key, title, help_text in [
+    (
+        "auto",
+        "Auto-focus Roblox",
+        "Bring Roblox forward at playback and restore focus if lost.",
+    ),
+    (
+        "relative",
+        "Window-relative positions",
+        "Advanced uses a separate list that moves with the game window.",
+    ),
+    (
+        "pause",
+        "Pause on focus loss",
+        "After playback starts, wait for you to return instead of refocusing.",
+    ),
+    (
+        "close",
+        "Stop if Roblox closes",
+        "When off, reconnect by pressing Start after reopening Roblox.",
+    ),
+]:
+    rule(settings_card)
+    line = frame(settings_card, pady=(9, 1))
+    cb = check(line, title, options[key])
+    cb.configure(command=update_options)
+    label(settings_card, help_text, 9, muted, anchor="w", padx=(24, 0), pady=(0, 10))
 mode(advanced)
 root.protocol("WM_DELETE_WINDOW", lambda: (save(), root.destroy()))
 if "--test" in sys.argv:
