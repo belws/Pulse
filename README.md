@@ -47,3 +47,11 @@ python pulse.py --test
 python -m pip install pyinstaller==6.22.3
 .\build.ps1
 ```
+
+## Code signing policy
+
+The current alpha is unsigned. We plan to use [SignPath.io](https://about.signpath.io/) with a certificate from the [SignPath Foundation](https://signpath.org/), subject to approval.
+
+[belws](https://github.com/belws) maintains Pulse, reviews contributions and approves signing requests. Release builds submitted for signing must come from the matching Git tag through GitHub Actions.
+
+Pulse runs offline. It stores settings locally and sends no data over the network. To uninstall, close Pulse and delete the executable, its settings file and any shortcuts you created.
