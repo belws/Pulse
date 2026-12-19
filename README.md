@@ -2,9 +2,9 @@
 
 Repeat a click or keystroke on Windows. Stay in one spot or draw a path across your desktop.
 
-[![Download Pulse.exe for Windows x64](docs/download.svg)](https://github.com/belws/Pulse/releases/download/v0.3.0-alpha/Pulse.exe)
+[![Download Pulse.exe for Windows x64](docs/download.svg)](https://github.com/belws/Pulse/releases/download/v0.6.1-alpha/Pulse.exe)
 
-**v0.3.0-alpha** · Windows x64 · [Release notes](https://github.com/belws/Pulse/releases/tag/v0.3.0-alpha)
+**v0.6.1-alpha** · Windows x64 · [Release notes](https://github.com/belws/Pulse/releases/tag/v0.6.1-alpha)
 
 ![Pulse in Advanced mode with three positions and twelve clicks per loop](docs/advanced.png)
 
