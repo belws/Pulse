@@ -93,10 +93,11 @@ def inside(box, xy):
 class Session:
     def __init__(self, auto, pause, close):
         self.auto, self.pause, self.close = auto, pause, close
-        self.window = find()
-        if not self.window:
-            raise RuntimeError("Open the Roblox desktop player first.")
-        self.process = pid(self.window)
+        try:
+            self.window = find()
+        except RuntimeError:
+            self.window = None
+        self.process = pid(self.window) if self.window else None
         self.active = False
         self.retry = 0
         self.deadline = None
@@ -105,10 +106,15 @@ class Session:
 
     def poll(self):
         now = time.monotonic()
-        if pid(self.window) != self.process:
-            if self.close:
-                raise RuntimeError("Roblox closed. Playback stopped.")
-            return "Roblox closed. Reopen it and press Start to reconnect."
+        if not self.window or pid(self.window) != self.process:
+            self.stable = self.box = None
+            self.window = None
+            candidate = u.GetForegroundWindow()
+            if not candidate or not player(candidate):
+                return "Waiting for you to reopen and focus Roblox."
+            self.window = candidate
+            self.process = pid(candidate)
+            self.deadline = None
         if u.GetForegroundWindow() != self.window or u.IsIconic(self.window):
             self.stable = None
             if self.pause and (self.active or not self.auto):
@@ -116,7 +122,7 @@ class Session:
             if self.deadline is None:
                 self.deadline = now + 6
             if now >= self.deadline:
-                raise RuntimeError("Focus Roblox and start again.")
+                return "Waiting for Roblox focus."
             if self.auto and now >= self.retry:
                 self.retry = now + 1
                 if u.IsIconic(self.window):

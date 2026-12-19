@@ -5,20 +5,33 @@ import sys
 import time
 import tkinter as tk
 import winsound
+from copy import deepcopy
 from ctypes.wintypes import POINT
 from pathlib import Path
+from tkinter import messagebox
 
 import respawn
 import roblox_window as rw
+from instances import Instance
+from studio import Studio, path_order
 
-VERSION = "0.4.0-alpha"
+VERSION = "0.6.1-alpha"
 if sys.platform != "win32" or c.sizeof(c.c_void_p) != 8:
     raise SystemExit("Pulse requires 64-bit Windows and 64-bit Python.")
 u = c.WinDLL("user32", use_last_error=True)
 u.SetProcessDPIAware()
 u.GetAsyncKeyState.restype = c.c_short
 base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
-config = base / "settings.json"
+testing = "--test" in sys.argv
+preferred = 2 if "--profile-2" in sys.argv else None
+try:
+    instance = None if testing else Instance(base, preferred)
+except RuntimeError as err:
+    messagebox.showinfo("Pulse", str(err))
+    raise SystemExit
+profile_dir = instance.path if instance else base
+slot = instance.number if instance else 1
+config = profile_dir / "settings.json"
 mouse = {
     1: "Left click",
     2: "Right click",
@@ -47,7 +60,7 @@ class Input(c.Structure):
     _fields_ = [("kind", c.c_uint), ("padding", c.c_uint), ("data", c.c_uint * 8)]
 
 
-def tap(k):
+def input_pair(k):
     events = (Input * 2)()
     for i, e in enumerate(events):
         if k in mouse:
@@ -59,6 +72,12 @@ def tap(k):
             e.data[1] = 2 * i + int(
                 k in (*range(33, 41), 45, 46, 91, 92, 111, 163, 165)
             )
+    return events
+
+
+def tap(k):
+    global pressed
+    events = input_pair(k)
     if advanced:
         if u.SendInput(1, c.byref(events[0]), c.sizeof(Input)) != 1:
             raise RuntimeError("Windows blocked the press.")
@@ -66,9 +85,14 @@ def tap(k):
             time.sleep(min(0.075, period * 0.35))
         finally:
             if u.SendInput(1, c.byref(events[1]), c.sizeof(Input)) != 1:
-                raise RuntimeError("Release blocked. Tap the key manually.")
-    elif u.SendInput(2, events, c.sizeof(Input)) != 2:
-        raise RuntimeError("Windows blocked this input. Check the target window.")
+                pressed = k
+                raise RuntimeError("Retrying input release.")
+    else:
+        sent = u.SendInput(2, events, c.sizeof(Input))
+        if sent != 2:
+            if sent == 1:
+                pressed = k
+            raise RuntimeError("Waiting for Windows to allow input.")
 
 
 bg, panel, field, ink, muted, mint = (
@@ -80,9 +104,13 @@ bg, panel, field, ink, muted, mint = (
     "#caf36c",
 )
 root = tk.Tk()
-root.title(f"Pulse   /   v{VERSION}")
+root.title(f"Pulse {slot}   /   v{VERSION}")
 root.configure(bg=bg)
 root.resizable(False, False)
+if slot == 2:
+    root.geometry(f"+{max(0, root.winfo_screenwidth() - 830)}+70")
+if slot == 2:
+    root.geometry(f"+{max(0, root.winfo_screenwidth() - 830)}+70")
 root.iconbitmap(str(Path(__file__).with_name("pulse.ico")))
 
 
@@ -177,6 +205,8 @@ def glide(x, y):
         raise RuntimeError("Move Pulse away from the recorded position.")
     keyboard = keys[0] not in mouse
     switching = keyboard and hwnd != u.GetForegroundWindow()
+    if pressed is not None and hwnd != press_window:
+        raise RuntimeError("Held glides must stay inside one window.")
     if switching:
         u.SetForegroundWindow(hwnd)
     if origin != (x, y):
@@ -217,6 +247,13 @@ def glide(x, y):
 
 
 units = {"ms": 0.001, "s": 1, "min": 60, "h": 3600}
+hold_enabled = tk.BooleanVar(value=False)
+hold_unit = tk.StringVar(value="s")
+hold_text = "1"
+hold_seconds = None
+pressed = None
+release_at = 0
+press_window = None
 start_value, start_unit = "0", "s"
 countdown = False
 watch = None
@@ -267,21 +304,242 @@ try:
         advanced = bool(saved.get("advanced"))
         detect.set(saved.get("death_detection") is True)
         alert.set(saved.get("death_alert") is True)
+        hold_enabled.set(saved.get("held") is True)
+        hold_text = saved.get("hold_value", "1")
+        if saved.get("hold_unit") in units:
+            hold_unit.set(saved["hold_unit"])
         start_value = saved.get("start_in", "0")
         if saved.get("start_unit") in units:
             start_unit = saved["start_unit"]
         slide_ms, wait_ms = saved.get("slide", "350"), saved.get("wait", "150")
 except (OSError, ValueError, TypeError, KeyError):
     pass
+if instance:
+    instance.configure(keys)
 running = False
 capture = None
 count = 0
 previous = set()
 
 
-def save():
+in_studio = False
+original = None
+path_index = 0
+path_pass = 1
+step_count = 0
+waiting = False
+path_ordered = []
+
+
+def chosen_hold():
+    if not hold_enabled.get():
+        return None
     try:
-        config.write_text(
+        seconds = float(hold_entry.get().replace(",", ".")) * units[hold_unit.get()]
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError
+        return seconds
+    except ValueError:
+        raise ValueError("Held duration must be zero or a positive number.") from None
+
+
+def snapshot():
+    data = {
+        "key": keys[0],
+        "hold": chosen_hold(),
+        "hold_unit": hold_unit.get(),
+        "ms": float(ms.get().replace(",", ".")),
+        "limit": int(times.get()),
+        "points": deepcopy(points) if advanced else [],
+        "relative": advanced and options["relative"].get(),
+        "slide": int(slide.get()) if advanced else 350,
+        "wait": int(wait.get()) if advanced else 150,
+    }
+    if advanced and not points:
+        raise ValueError("Record a position in Advanced before saving this preset.")
+    validate(data)
+    return data
+
+
+def validate(data):
+    h = data.get("hold")
+    if h is not None and (not math.isfinite(h) or h <= 0):
+        raise ValueError(
+            "Studio needs a timed hold. Set Held above zero before saving."
+        )
+    if data["key"] in keys[1:]:
+        raise ValueError(
+            "Preset input conflicts with a hotkey. Change the binding first."
+        )
+    if (
+        not 0 < data["key"] < 255
+        or not math.isfinite(data["ms"])
+        or (
+            data["ms"] < 10
+            and not (data["ms"] == 0 and h is not None and data["points"])
+        )
+        or not 0 <= data["limit"] <= 999999
+    ):
+        raise ValueError("Check the interval and repeat count before saving.")
+    if not 50 <= data["slide"] <= 60000 or not 0 <= data["wait"] <= 60000:
+        raise ValueError("Check pointer timing before saving.")
+    if any(
+        len(p) != 3 or not all(type(v) == int for v in p) or p[2] < 1
+        for p in data["points"]
+    ):
+        raise ValueError("Invalid preset coordinates.")
+
+
+def load_preset(data):
+    global points
+    validate(data)
+    keys[0] = data["key"]
+    hold_enabled.set(data.get("hold") is not None)
+    if hold_enabled.get():
+        u_name = data.get("hold_unit", "s")
+        hold_unit.set(u_name if u_name in units else "s")
+        hold_entry.config(state="normal")
+        hold_entry.delete(0, "end")
+        hold_entry.insert(0, format(data["hold"] / units[hold_unit.get()], ".12g"))
+    if data["points"]:
+        options["relative"].set(data["relative"])
+        points = game_points if data["relative"] else desktop_points
+        points[:] = deepcopy(data["points"])
+        refresh(0)
+    for entry_widget, value in [
+        (ms, data["ms"]),
+        (times, data["limit"]),
+        (slide, data["slide"]),
+        (wait, data["wait"]),
+    ]:
+        entry_widget.delete(0, "end")
+        entry_widget.insert(0, str(value))
+    mode(bool(data["points"]))
+    save()
+
+
+def launch():
+    if pressed is not None:
+        return
+    if not in_studio:
+        start()
+        return
+    global \
+        original, \
+        path_ordered, \
+        path_index, \
+        path_pass, \
+        count, \
+        running, \
+        session, \
+        watch, \
+        due, \
+        progress
+    if running or studio.modal or studio.drag or studio.error:
+        return
+    try:
+        path_ordered = path_order(studio.nodes)
+        needs_game = False
+        for n in (studio.nodes[k] for k in path_ordered):
+            if (
+                n.get("death") or (n["kind"] in ("preset", "wait") and not n["value"])
+            ) and not detect.get():
+                raise ValueError("Enable Death detection in Advanced to run this path.")
+        for k in path_ordered:
+            n = studio.nodes[k]
+            if n["kind"] == "preset":
+                d = studio.library[n["ref"]]["data"]
+                validate(d)
+                needs_game |= d["relative"]
+        if detect.get() or needs_game or any(options[k].get() for k in ("auto", "pause", "close")):
+            session = rw.Session(
+                options["auto"].get(), options["pause"].get(), options["close"].get()
+            )
+    except (RuntimeError, ValueError, TypeError, KeyError, OverflowError) as err:
+        note.config(text=str(err))
+        return
+    original = (advanced, points, keys[0], options["relative"].get())
+    running = True
+    count = 0
+    progress = ""
+    path_index = 0
+    path_pass = 1
+    due = time.monotonic() + 0.4
+    if detect.get():
+        watch = respawn.Detector()
+        watch.window = None
+        watch.next_sample = due
+    for w in [ms, times, go, *controls, *binds]:
+        w.config(state="disabled")
+    studio.lock(True)
+    begin_step()
+
+
+def begin_step():
+    global hold_seconds
+    global \
+        advanced, \
+        points, \
+        index, \
+        remaining, \
+        total, \
+        period, \
+        duration, \
+        settle, \
+        waiting, \
+        due, \
+        step_count, \
+        progress
+    k = path_ordered[path_index]
+    n = studio.nodes[k]
+    studio.active = k
+    studio.draw()
+    step_count = 0
+    waiting = n["kind"] == "wait"
+    if waiting:
+        due = max(time.monotonic(), due) + n["value"] / 1000
+        progress = "Wait"
+        status("Waiting")
+        return
+    item = studio.library[n["ref"]]
+    data = item["data"]
+    points = data["points"]
+    advanced = bool(points)
+    options["relative"].set(data["relative"])
+    keys[0] = data["key"]
+    hold_seconds = data.get("hold")
+    period = data["ms"] / 1000
+    duration = data["slide"] / 1000
+    settle = data["wait"] / 1000
+    index = 0
+    remaining = points[0][2] if advanced else 0
+    total = n["value"] * (sum(p[2] for p in points) if advanced else 1)
+    progress = item["name"]
+    status("Running")
+
+
+def advance_path():
+    global path_index, path_pass, due
+    dest = studio.nodes[studio.active]["next"]
+    if dest:
+        path_index = path_ordered.index(dest)
+    else:
+        if studio.repeat and path_pass >= studio.repeat:
+            stop("Complete")
+            return
+        path_index = 0
+        path_pass += 1
+    if studio.nodes[path_ordered[path_index]]["kind"] == "wait" or waiting:
+        due = time.monotonic()
+    begin_step()
+
+
+def save():
+    if original is not None:
+        return
+    try:
+        temp = config.with_suffix(".json.tmp")
+        temp.write_text(
             json.dumps(
                 {
                     "keys": keys,
@@ -295,31 +553,193 @@ def save():
                     "wait": wait.get(),
                     "start_in": start_in.get(),
                     "start_unit": unit.get(),
+                    "held": hold_enabled.get(),
+                    "hold_value": hold_entry.get(),
+                    "hold_unit": hold_unit.get(),
                     "death_detection": detect.get(),
                     "death_alert": alert.get(),
                 }
             )
         )
+        temp.replace(config)
     except OSError:
         note.config(text="Couldn't save settings.")
 
 
 def status(s):
     badge.config(text="●  " + s, fg=mint if running else muted)
-    counter.config(text="1 press" if count == 1 else f"{count:,} presses")
+    if in_studio or (
+        advanced and hold_enabled.get() and ms.get().strip() in ("0", "0.0")
+    ):
+        counter.config(text=f"{count:,} steps")
+    else:
+        counter.config(text="1 press" if count == 1 else f"{count:,} presses")
     if advanced and not running:
         draw()
     go.config(bg=field if running else mint)
     halt.config(bg="#ff937c" if running else field, fg=bg if running else ink)
-    if advanced and (running or s == "Complete"):
+    if in_studio:
+        if running:
+            node = studio.nodes[studio.active]
+            desc = (
+                ("Waiting for death" if waiting_for_death() else "Waiting")
+                if waiting
+                else studio.library[node["ref"]]["name"]
+                + (f"   {step_count}/{total}" if total else "   ·   Until death")
+            )
+            note.config(
+                text=f"Pass {path_pass}    ·    Step {path_index + 1}/{len(path_ordered)}    ·    {desc}    ·    {name(keys[2])} to stop"
+            )
+        else:
+            note.config(
+                text=f"Path {s.lower()}    ·    {count} steps"
+                if s != "Ready"
+                else studio_hint()
+            )
+    elif advanced and (running or s == "Complete"):
         note.config(
             text=progress
             + ("   •   " + name(keys[2]) + " to stop" if running else "   •   Complete")
         )
 
 
+def send_edge(key, up):
+    event = input_pair(key)[int(up)]
+    return u.SendInput(1, c.byref(event), c.sizeof(Input)) == 1
+
+
+def release_input():
+    global pressed
+    if pressed is None:
+        return True
+    if not send_edge(pressed, True):
+        return False
+    pressed = None
+    return True
+
+
+def start_hold():
+    global pressed, press_window, release_at
+    key = keys[0]
+    if key in held([key]):
+        raise RuntimeError("Release the selected input before starting a hold.")
+    press_window = u.GetForegroundWindow()
+    if not press_window or not send_edge(key, False):
+        raise RuntimeError("Windows blocked the hold.")
+    pressed = key
+    release_at = next_deadline()
+    status("Holding")
+    show_hold()
+
+
+def joined_hold():
+    return advanced and hold_seconds is not None and period == 0
+
+
+def final_step():
+    return total > 0 and (step_count if in_studio else count) + 1 >= total
+
+
+def next_deadline():
+    if hold_seconds:
+        return time.monotonic() + hold_seconds
+    if joined_hold() and len(points) > 1 and not final_step():
+        return time.monotonic() + 0.05
+    return math.inf
+
+
+def hold_tick():
+    """With a zero release gap, advance logical steps under one physical press."""
+    global motion, release_at, due
+    if u.GetForegroundWindow() != press_window:
+        recover("Return to the original window.", press_window)
+        return
+    if motion is not None:
+        if next(motion, True) is not True:
+            show_hold()
+            return
+        motion = None
+        status("Holding")
+    if time.monotonic() < release_at:
+        show_hold()
+        return
+    due = time.monotonic()
+    if not joined_hold() or final_step():
+        if release_input():
+            finish_press()
+        else:
+            recover("Retrying input release.")
+        return
+    previous_index = index
+    finish_press()
+    release_at = next_deadline()
+    if index != previous_index:
+        xy = screen_point(index, session.box if session else None)
+        if target(*xy) != press_window:
+            raise RuntimeError("Keep all held positions inside the same window.")
+        if not in_studio:
+            select(index)
+        motion = glide(*xy)
+    else:
+        status("Holding")
+    show_hold()
+
+
+def show_hold():
+    left = release_at - time.monotonic()
+    length = f"   ·   {max(0, left):.1f} s left" if math.isfinite(left) else ""
+    prefix = f"Position {index + 1}/{len(points)}   ·   " if joined_hold() else ""
+    if motion is not None and left <= 0:
+        length = ""
+    text = f"{prefix}Holding {name(pressed)}{length}   ·   {name(keys[2])} to release and stop"
+    if note["text"] != text:
+        note.config(text=text)
+
+
+retry_at = 0
+resume_window = None
+paused_at = None
+
+
+def recover(message, window=None):
+    global retry_at, resume_window, paused_at, motion, focus_message
+    now = time.monotonic()
+    if paused_at is None:
+        paused_at = now
+    retry_at = now + 0.2
+    resume_window = window
+    motion = None
+    if release_input():
+        if instance:
+            instance.pointer.drop()
+    else:
+        message = "Retrying input release."
+    if watch:
+        watch.next_sample = 0
+    if message != focus_message:
+        focus_message = message
+        status("Paused")
+        note.config(text=message)
+    return True
+
+
 def stop(reason="Stopped"):
+    global retry_at, resume_window, paused_at
+    retry_at = 0
+    resume_window = paused_at = None
+    released = release_input()
+    if instance:
+        instance.capture.drop()
+        if released:
+            instance.pointer.drop()
     global running, capture, motion, countdown, watch, session, focus_message
+    global original, advanced, points, waiting
+    if original is not None:
+        advanced, points, keys[0], relative = original
+        options["relative"].set(relative)
+        original = None
+        waiting = False
+        studio.lock(False)
     session = None
     focus_message = ""
     watch = None
@@ -337,7 +757,38 @@ def stop(reason="Stopped"):
         else "Clicks follow the pointer. Keys go to the active window."
     )
     sync_alert()
+    sync_hold()
     status(reason)
+    if not released:
+        note.config(text="Windows blocked release. Tap the held input manually.")
+
+
+def waiting_for_death():
+    return in_studio and waiting and not studio.nodes[studio.active]["value"]
+
+
+def on_respawn(now):
+    global motion, due, path_index
+    motion = None
+    if not release_input():
+        recover("Retrying input release.")
+        return
+    if instance:
+        instance.pointer.drop()
+    if alert.get():
+        winsound.MessageBeep()
+    if waiting_for_death():
+        advance_path()
+        return
+    dest = studio.nodes[studio.active].get("death") if in_studio else None
+    if not dest:
+        stop("Respawn detected")
+        note.config(text="Death camera detected. Playback stopped.")
+        return
+    path_index = path_ordered.index(dest)
+    due = now
+    begin_step()
+    note.config(text="Death camera cleared. Following the coral wire.")
 
 
 def monitor():
@@ -345,35 +796,24 @@ def monitor():
     global motion
     now = time.monotonic()
     try:
-        if watch.window is None:
-            watch.window = respawn.game_window()
-            if not watch.window:
-                if now < watch.focus_deadline:
-                    note.config(text="Focus Roblox to begin. No inputs sent.")
-                    return True
-                raise RuntimeError("Focus Roblox and use the start key.")
+        watch.window = session.window
         if respawn.game_window() != watch.window:
-            raise RuntimeError("Roblox lost focus. Playback stopped.")
+            return recover("Waiting for Roblox focus.")
         if now >= watch.next_sample:
             watch.next_sample = now + 0.125
             paused = watch.paused
             if watch.update(respawn.capture(watch.window), now):
-                stop("Respawn detected")
-                note.config(text="Respawn shield confirmed. Playback stopped.")
-                if alert.get():
-                    winsound.MessageBeep()
+                on_respawn(now)
                 return True
             if watch.paused:
                 motion = None
                 status("Checking")
-                note.config(text="Scene changed. Checking for a respawn shield…")
+                note.config(text="Death detected. Waiting for the aerial view to clear…")
             elif paused:
                 status("Running")
         return watch.paused
     except (RuntimeError, OSError) as exc:
-        stop("Stopped")
-        note.config(text=str(exc))
-        return True
+        return recover(f"{exc} Retrying…")
 
 
 def game_enabled():
@@ -382,28 +822,30 @@ def game_enabled():
     )
 
 
-def check_focus():
-    global motion, focus_message, due
-    try:
-        message = session.poll() or ""
-    except RuntimeError as err:
-        stop("Stopped")
-        note.config(text=str(err))
+def playback_paused():
+    global paused_at, due, focus_message, resume_window
+    now = time.monotonic()
+    if now < retry_at:
         return True
-    if message:
-        motion = None
-        if message != focus_message:
-            focus_message = message
-            status("Paused")
-            note.config(text=message)
-        return True
-    if focus_message:
+    if paused_at is not None and not release_input():
+        return recover("Retrying input release.", resume_window)
+    if resume_window and not session and u.GetForegroundWindow() != resume_window:
+        return recover("Return to the original window.", resume_window)
+    if session:
+        try:
+            message = session.poll()
+        except (RuntimeError, OSError) as err:
+            return recover(str(err))
+        if message:
+            return recover(message)
+    if paused_at is not None:
+        due += max(0, now - paused_at)
+        paused_at = resume_window = None
         focus_message = ""
-        status("Running")
-        if not advanced:
+        status("Waiting" if waiting else "Running")
+        if not advanced and not in_studio:
             note.config(text=f"Press {name(keys[2])} to stop.")
-        due = max(due, time.monotonic())
-    return False
+    return watch is not None and monitor()
 
 
 def screen_point(i, box):
@@ -417,7 +859,7 @@ def screen_point(i, box):
 
 
 def start():
-    global session
+    global session, hold_seconds
     if settings_open:
         return
     global running, count, due, period, total, index, remaining
@@ -427,10 +869,20 @@ def start():
     try:
         period = float(ms.get().replace(",", ".")) / 1000
         total = int(times.get())
-        if not math.isfinite(period) or period < 0.01 or total < 0:
+        zero_gap = advanced and hold_enabled.get() and period == 0
+        if not math.isfinite(period) or (period < 0.01 and not zero_gap) or total < 0:
             raise ValueError
     except ValueError:
-        note.config(text="Enter at least 10 ms and a whole repeat count of 0 or more.")
+        note.config(
+            text="Use 0 or at least 10 ms and a whole loop count."
+            if advanced and hold_enabled.get()
+            else "Enter at least 10 ms and a whole repeat count of 0 or more."
+        )
+        return
+    try:
+        hold_seconds = chosen_hold()
+    except ValueError as err:
+        note.config(text=str(err))
         return
     seconds = 0
     if advanced:
@@ -455,7 +907,7 @@ def start():
         index = 0
         remaining = points[0][2]
         total *= sum(pt[2] for pt in points)
-    if game_enabled():
+    if game_enabled() or (advanced and detect.get()):
         try:
             session = rw.Session(
                 options["auto"].get(), options["pause"].get(), options["close"].get()
@@ -474,7 +926,6 @@ def start():
     if advanced and detect.get():
         watch = respawn.Detector()
         watch.window = None
-        watch.focus_deadline = due + 8
         watch.next_sample = due
     for w in [ms, times, go, *controls, *binds]:
         w.config(state="disabled")
@@ -502,6 +953,9 @@ def bind(i):
     if running:
         return
     stop("Binding")
+    if instance and not instance.capture.take():
+        note.config(text="Finish binding in the other Pulse window first.")
+        return
     root.focus_set()
     capture = i
     previous = held(range(1, 255))
@@ -520,13 +974,54 @@ def held(codes):
     return {k for k in codes if u.GetAsyncKeyState(k) & 32768}
 
 
+def finish_press():
+    global count, remaining, index, progress, due, step_count
+    if instance and pressed is None:
+        instance.pointer.drop()
+    count += 1
+    if advanced:
+        remaining -= 1
+        n = points[index][2]
+        progress = f"Position {index + 1}   •   {n - remaining} / {n} sent"
+        if remaining == 0:
+            index = (index + 1) % len(points)
+            remaining = points[index][2]
+    due += period
+    if due < time.monotonic():
+        due = time.monotonic() + period
+    if in_studio:
+        step_count += 1
+        if total and step_count >= total:
+            advance_path()
+        else:
+            status("Running")
+    elif total and count >= total:
+        stop("Complete")
+    else:
+        status("Running")
+
+
 def tick():
+    try:
+        playback_tick()
+    except Exception as exc:
+        if not running:
+            raise
+        recover(f"Playback paused. Retrying… {exc}")
+        root.after(100, tick)
+
+
+def playback_tick():
     """Poll bindings and advance playback by at most one press."""
-    global previous, due, count, index, remaining, motion, progress, countdown, session
+    global previous, due, motion, progress, countdown, session
+    if instance and pressed is None and motion is None:
+        instance.pointer.drop()
     down = held(range(1, 255) if capture is not None else keys[1:])
     fresh = down - previous
     previous = down
-    if capture is not None:
+    if capture is not None and root.focus_displayof() is None:
+        stop("Ready")
+    elif capture is not None:
         candidates = fresh - {16, 17, 18}
         if candidates:
             k = min(candidates)
@@ -534,6 +1029,8 @@ def tick():
                 note.config(
                     text="Choose a different key. Start and stop need keyboard keys."
                 )
+            elif instance and capture and not instance.assign(capture, k):
+                note.config(text="That shortcut belongs to another Pulse window.")
             else:
                 keys[capture] = k
                 stop("Ready")
@@ -541,43 +1038,51 @@ def tick():
     elif keys[2] in down:
         if running:
             stop()
-    elif settings_open:
+    elif pressed is not None and not running:
+        if not release_input():
+            note.config(text="Release blocked. Tap the held input manually.")
+    elif (
+        (fresh and instance and instance.other_binding())
+        or settings_open
+        or (in_studio and studio.modal)
+    ):
         pass
-    elif running and session and rw.pid(session.window) != session.process:
-        if session.close:
-            stop("Stopped")
-            note.config(text="Roblox closed. Playback stopped.")
-        elif keys[1] in fresh:
-            try:
-                session = rw.Session(session.auto, session.pause, session.close)
-                if watch:
-                    watch.window = None
-            except RuntimeError:
-                stop("Stopped")
-                note.config(text="Open Roblox first.")
-        else:
-            check_focus()
     elif drag is not None:
         pass
-    elif advanced and not running and keys[3] in fresh:
+    elif not in_studio and advanced and not running and keys[3] in fresh:
         record()
-    elif keys[1] in fresh:
-        start()
+    elif keys[1] in fresh and not running:
+        launch()
     elif countdown and time.monotonic() < due:
         show_time_left()
-    elif (
-        running
-        and session
-        and (session.active or time.monotonic() >= due)
-        and check_focus()
-    ) or (
-        running
-        and watch is not None
-        and (watch.window or time.monotonic() >= due)
-        and monitor()
-    ):
+    elif running and playback_paused():
         countdown = False
+        if not release_input():
+            recover("Retrying input release.")
+    elif running and pressed is not None:
+        try:
+            hold_tick()
+        except (RuntimeError, OSError) as err:
+            recover(str(err))
+    elif running and waiting_for_death():
+        pass  # Only on_respawn can advance this step.
+    elif running and in_studio and waiting:
+        left = due - time.monotonic()
+        if left <= 0:
+            advance_path()
+        else:
+            text = f"Pass {path_pass}    ·    Step {path_index + 1}/{len(path_ordered)}    ·    Wait {left:.1f} s    ·    {name(keys[2])} to stop"
+            if note["text"] != text:
+                note.config(text=text)
     elif running and time.monotonic() >= due:
+        if instance and (advanced or keys[0] in mouse) and not instance.pointer.take():
+            if badge["text"] != "●  Waiting":
+                status("Waiting")
+                note.config(
+                    text="Waiting for the other Pulse window to finish its movement."
+                )
+            root.after(12, tick)
+            return
         countdown = False
         try:
             if advanced:
@@ -589,7 +1094,8 @@ def tick():
                 if motion is None:
                     if remaining == points[index][2]:
                         progress = f"Position {index + 1}   •   0 / {remaining} sent"
-                        select(index)
+                        if not in_studio:
+                            select(index)
                     if watch and target(*xy) != watch.window:
                         raise RuntimeError(
                             "Target outside Roblox. Check your positions."
@@ -601,7 +1107,7 @@ def tick():
                 motion = None
                 due = time.monotonic()
             if watch and (
-                respawn.game_window() != watch.window or target(*xy) != watch.window
+                respawn.game_window() != watch.window or (advanced and target(*xy) != watch.window)
             ):
                 raise RuntimeError("Keep the target inside the visible Roblox window.")
             if session:
@@ -622,26 +1128,15 @@ def tick():
                         raise RuntimeError(
                             "Move the pointer inside Roblox before clicking."
                         )
-            tap(keys[0])
-        except RuntimeError as err:
-            stop("Blocked")
-            note.config(text=str(err))
-        else:
-            count += 1
-            if advanced:
-                remaining -= 1
-                n = points[index][2]
-                progress = f"Position {index + 1}   •   {n - remaining} / {n} sent"
-                if remaining == 0:
-                    index = (index + 1) % len(points)
-                    remaining = points[index][2]
-            due += period
-            if due < time.monotonic():
-                due = time.monotonic() + period
-            if total and count >= total:
-                stop("Complete")
+            if hold_seconds is None:
+                tap(keys[0])
             else:
-                status("Running")
+                start_hold()
+        except (RuntimeError, OSError) as err:
+            recover(str(err))
+        else:
+            if pressed is None:
+                finish_press()
     root.after(5 if running or capture is not None else 12, tick)
 
 
@@ -653,7 +1148,57 @@ def rule(p):
     frame(p, field).configure(height=1)
 
 
+def studio_hint():
+    if studio.error:
+        return studio.error
+    if any(
+        n.get("death") or (n["kind"] in ("preset", "wait") and not n["value"])
+        for n in studio.nodes.values()
+    ):
+        if not detect.get():
+            return "Enable Death detection in Advanced to use this path."
+        if any(n["kind"] == "wait" and not n["value"] for n in studio.nodes.values()):
+            return f"{name(keys[1])} to run   ·   {name(keys[2])} to stop   ·   Wait for death continues once per confirmed respawn"
+        return f"{name(keys[1])} to run   ·   {name(keys[2])} to stop   ·   Select a preset to edit its On death route"
+    guard = "   ·   Death detection on" if detect.get() else ""
+    return f"{name(keys[1])} to run   ·   {name(keys[2])} to stop   ·   Use Wait instead of Start in{guard}"
+
+
+def open_studio():
+    global in_studio
+    if in_studio or running:
+        return
+    if settings_open:
+        mode(advanced)
+    hide_targets()
+    stop("Ready")
+    save()
+    in_studio = True
+    body.pack_forget()
+    studio.pack(fill="both", padx=16, before=note)
+    go.config(text="▶   Run path")
+    for i, w in enumerate(tabs):
+        w.config(bg="#30392b" if i == 3 else bg, fg=mint if i == 3 else muted)
+    note.config(text=studio_hint())
+    studio.fit()
+    if studio.chosen == "start":
+        chosen = next((k for k, n in studio.nodes.items() if n.get("death")), None)
+        if chosen:
+            studio.chosen = chosen
+            studio.refresh(studio.nodes[chosen]["ref"])
+
+
+def leave_studio():
+    global in_studio
+    if in_studio:
+        studio.pack_forget()
+        in_studio = False
+        go.config(text="▶   Start")
+        body.pack(fill="x", padx=16, before=note)
+
+
 def preferences():
+    leave_studio()
     global settings_open
     hide_targets()
     stop("Idle")
@@ -689,6 +1234,7 @@ def update_options():
 
 
 def mode(value):
+    leave_studio()
     global advanced, settings_open
     if settings_open:
         settings_open = False
@@ -728,11 +1274,12 @@ for i, h in enumerate([8, 19, 30, 16, 8]):
         fill=mint,
         capstyle="round",
     )
-label(head, "Pulse", 17, ink, True, side="left", padx=(6, 22))
+label(head, f"Pulse {slot}", 17, ink, True, side="left", padx=(6, 22))
 tabs = [
     button(head, "Simple", lambda: mode(False), 9),
     button(head, "Advanced", lambda: mode(True), 11),
     button(head, "Settings", preferences, 10),
+    button(head, "Studio", open_studio, 9),
 ]
 badge = label(head, "", 10, muted, True, side="right", padx=(16, 0))
 body = frame(root, bg, padx=16)
@@ -776,7 +1323,71 @@ keyrow(extras, "Add position", 3)
 timing = frame(left, padx=16, pady=(0, 12))
 rule(timing)
 section(timing, "PLAYBACK")
-_, ms = number(timing, "Interval", delay)
+hold_row = frame(timing, pady=3)
+hold_toggle = tk.Checkbutton(
+    hold_row,
+    text="Held",
+    variable=hold_enabled,
+    bg=panel,
+    fg=ink,
+    selectcolor=field,
+    activebackground=panel,
+    activeforeground=mint,
+    font=("Segoe UI", 10),
+    cursor="hand2",
+    highlightthickness=0,
+)
+hold_toggle.pack(side="left")
+hold_group = tk.Frame(hold_row, bg=panel)
+hold_group.pack(side="right")
+hold_entry = entry(hold_group, hold_text)
+hold_menu = tk.OptionMenu(hold_group, hold_unit, *units)
+hold_menu.config(
+    width=3,
+    font=("Segoe UI", 9),
+    relief="flat",
+    bg=field,
+    fg=ink,
+    activebackground=mint,
+    activeforeground=bg,
+    bd=0,
+    highlightthickness=0,
+    cursor="hand2",
+)
+hold_menu["menu"].configure(
+    bg=field, fg=ink, activebackground=mint, activeforeground=bg
+)
+hold_menu.pack(side="left")
+hold_help = tk.Label(
+    timing, text="0 holds until Stop", bg=panel, fg=muted, font=("Segoe UI", 9)
+)
+interval_label, ms = number(timing, "Interval", delay)
+
+
+def sync_hold():
+    state = "normal" if hold_enabled.get() and not running else "disabled"
+    hold_entry.configure(state=state)
+    hold_menu.configure(state=state)
+    interval_label.configure(text="After release" if hold_enabled.get() else "Interval")
+    if hold_enabled.get():
+        hold_help.config(text="0 holds until Stop")
+        hold_help.pack(after=hold_row, anchor="e")
+    else:
+        hold_help.pack_forget()
+    if advanced and hold_enabled.get():
+        gap_hint.pack(after=interval_label.master, anchor="e")
+    else:
+        gap_hint.pack_forget()
+
+
+gap_hint = tk.Label(
+    timing,
+    text="0 ms keeps holding through glides",
+    bg=panel,
+    fg=mint,
+    font=("Segoe UI", 9),
+)
+hold_toggle.configure(command=sync_hold)
 repeat_label, times = number(timing, "Loops", limit, "×")
 label(timing, "0 = continuous", 9, muted, anchor="e", pady=(0, 4))
 motionbox = tk.Frame(timing, bg=panel)
@@ -846,7 +1457,7 @@ tip.overrideredirect(True)
 tip.attributes("-topmost", True)
 tk.Label(
     tip,
-    text="Roblox only • Super Power Training Simulator\nExperimental. Other games may be added on request.\nKeep Roblox visible and focused. Stops on a confirmed respawn shield.",
+    text="Roblox only • Super Power Training Simulator\nExperimental. Other games may be added on request.\nKeep Roblox visible and focused. Detects the aerial death camera.",
     justify="left",
     bg=field,
     fg=ink,
@@ -865,6 +1476,8 @@ hint.bind("<Leave>", lambda e: tip.withdraw())
 alerts = frame(game)
 sound_check = check(alerts, "Play sound on death", alert)
 guard_check.configure(command=sync_alert)
+marker_color = mint if slot == 1 else "#8ed2ff"
+marker_color = mint if slot == 1 else "#8ed2ff"
 markers = []
 drag = None
 u.SetWindowPos.argtypes = [
@@ -967,7 +1580,7 @@ def show_targets():
             win, width=81, height=81, highlightthickness=0, bg=clear, cursor="fleur"
         )
         cv.pack()
-        for color, width in [(bg, 6), (mint, 2)]:
+        for color, width in [(bg, 6), (marker_color, 2)]:
             cv.create_oval(19, 19, 61, 61, outline=color, width=width)
             for x, y in [(1, 0), (0, 1)]:
                 cv.create_line(
@@ -978,7 +1591,7 @@ def show_targets():
                     fill=color,
                     width=width,
                 )
-        cv.create_oval(50, 3, 77, 30, fill=mint, outline=bg, width=2)
+        cv.create_oval(50, 3, 77, 30, fill=marker_color, outline=bg, width=2)
         cv.create_text(64, 16, text=str(i + 1), font=("Segoe UI", 10, "bold"), fill=bg)
         cv.bind("<ButtonPress-1>", lambda e, j=i: begin_drag(e, j))
         cv.bind("<B1-Motion>", move_marker)
@@ -1206,6 +1819,9 @@ for title, value in [("Glide", slide_ms), ("After arrival", wait_ms)]:
     else:
         wait = editor
 controls = [
+    hold_toggle,
+    hold_entry,
+    hold_menu,
     guard_check,
     sound_check,
     start_in,
@@ -1223,7 +1839,7 @@ controls = [
 amount.bind("<Return>", lambda e: edit("update") if not running else None)
 note = label(root, "", 10, muted, pady=11, padx=16)
 foot = frame(root, bg, padx=14, pady=(0, 16))
-go = button(foot, "▶   Start", start, 14, mint)
+go = button(foot, "▶   Start", launch, 14, mint)
 halt = button(foot, "■   Stop", stop, 14)
 halt.configure(activebackground="#ffac98")
 counter = label(foot, "", 11, ink, True, side="right", padx=6)
@@ -1256,8 +1872,8 @@ for key, title, help_text in [
     ),
     (
         "close",
-        "Stop if Roblox closes",
-        "When off, reconnect by pressing Start after reopening Roblox.",
+        "Wait for Roblox to reopen",
+        "Enable Roblox tracking. Playback resumes when you focus the player.",
     ),
 ]:
     rule(settings_card)
@@ -1265,8 +1881,30 @@ for key, title, help_text in [
     cb = check(line, title, options[key])
     cb.configure(command=update_options)
     label(settings_card, help_text, 9, muted, anchor="w", padx=(24, 0), pady=(0, 10))
+studio = Studio(root, profile_dir / "studio.json", snapshot, load_preset, name, note)
 mode(advanced)
-root.protocol("WM_DELETE_WINDOW", lambda: (save(), root.destroy()))
+if "--studio" in sys.argv and not testing:
+    open_studio()
+
+
+def close_app():
+    stop()
+    if not release_input():
+        return
+    save()
+    root.destroy()
+
+
+def callback_error(kind, exc, tb):
+    stop("Error")
+    note.config(text="Playback stopped after an error.")
+    import traceback
+
+    traceback.print_exception(kind, exc, tb)
+
+
+root.report_callback_exception = callback_error
+root.protocol("WM_DELETE_WINDOW", close_app)
 if "--test" in sys.argv:
     root.update()
     assert c.sizeof(Input) == 40
@@ -1303,4 +1941,7 @@ if "--test" in sys.argv:
     print("Loop test passed")
 else:
     tick()
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        release_input()

@@ -2,65 +2,85 @@
 
 import ctypes as c
 from ctypes.wintypes import POINT, RECT
-import math
 
 SAMPLES = [4 * (y * 256 + x) for y in range(10, 250, 12) for x in range(10, 250, 12)]
-ANGLES = [(math.cos(i * math.pi / 8), math.sin(i * math.pi / 8)) for i in range(16)]
-RINGS = [
-    [
-        (
-            4 * (round(y * r) * 256 + round(x * r)),
-            4 * (round(y * (r * 1.35 + 1)) * 256 + round(x * (r * 1.35 + 1))),
-        )
-        for x, y in ANGLES
-    ]
-    for r in range(5, 32)
-]
+# Water silhouette around the two islands and bridge, sampled in the
+# central square. Ignore the edges and bottom HUD.
+COAST = (
+    "~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+    "~~~~~~~...~~~~~~~~~~.~~~~~..",
+    "~~~........~~~~~~~~~........",
+    "~~..........~~~~~~~~........",
+    "~~..........~~~.~~~.........",
+    "~............~~......~~.....",
+    ".................~~~~~~~....",
+    "..............~.~~~~~~~~~...",
+    "..............~~~~~~~~~~~~~.",
+    "...............~~~~~~~~~~~~~",
+    "................~~~~~~~~~~~~",
+    "................~~~~~~~~~~~~",
+    "................~~~~~~~~~~~~",
+    ".................~~~~~~~~~~~",
+    "..................~~~~~~~~~~",
+    "....................~~~~~~~~",
+    ".......................~~~~~",
+    ".........................~~~",
+    ".........................~~~",
+    "..........................~~",
+    "..........................~~",
+    ".........................~~~",
+    ".........................~~~",
+    "...................~~~~~~~~~",
+    "................~~~~~~~~~~~~",
+    "~~............~~~~~~~~~~~~~~",
+    "~~~~~.......~~~~~~~~~~~~~~~~",
+)
+POINTS = [(4 * ((16 + y*8)*256 + 16 + x*8), ch == "~")
+          for y, row in enumerate(COAST) for x, ch in enumerate(row)]
 
 
-def shield(frame):
-    # Compare the blue rim against the scenery immediately outside it.
-    def blue(i):
-        b, g, r = frame[i : i + 3]
-        return min(b - r, b - g)
-
-    for y in range(126, 143, 2):
-        for x in (128, 130, 126, 132, 124):
-            center = 4 * (256 * y + x)
-            for ring in RINGS:
-                hits = 0
-                for j, (inner, outer) in enumerate(ring):
-                    b = blue(center + inner)
-                    if b > 23 and b - max(0, blue(center + outer)) > 18:
-                        hits += 1
-                        if hits >= 11:
-                            return True
-                    if j - hits >= 5:
-                        break
+def aerial(frame):
+    # Require both water and land to match, even on mostly solid screens.
+    for offset in (0, -8, 8, -2048, 2048):
+        missed = extra = 0
+        for i, water in POINTS:
+            b, g, r = frame[i+offset:i+offset+3]
+            if g-r > 32 and b-r > 40 and b >= g-5:
+                extra += not water
+            else:
+                missed += water
+            if missed > 45 or extra > 55:
+                break
+        else:
+            return True
     return False
 
 
 class Detector:
     def __init__(self):
-        self.last = None
-        self.until = 0
-        self.hits = 0
         self.paused = False
         self.next_sample = 0
+        self.latched = False
+        self.clear_since = None
 
     def update(self, frame, now):
-        sample = [frame[i : i + 3] for i in SAMPLES]
-        if self.last is not None:
-            changed = sum(
-                max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2])) > 38
-                for a, b in zip(sample, self.last)
-            )
-            if changed > len(sample) * 0.44:
-                self.until = now + 5.5
-        self.last = sample
-        self.paused = now < self.until
-        self.hits = self.hits + 1 if self.paused and shield(frame) else 0
-        return self.hits >= 3
+        visible = aerial(frame)
+        if self.latched:
+            if visible:
+                self.clear_since = None
+            elif self.clear_since is None:
+                self.clear_since = now
+            elif now - self.clear_since >= 0.5:
+                self.latched = False
+            return False
+        if visible:
+            self.paused = True
+        elif self.paused:
+            self.paused = False
+            self.latched = True
+            self.clear_since = now
+            return True
+        return False
 
 
 user = c.WinDLL("user32")

@@ -7,3 +7,7 @@
 __pycache__/
 .ruff_cache/
 Thumbs.db
+/studio.json
+/studio.json.tmp
+/profiles/
+/settings.json.tmp
