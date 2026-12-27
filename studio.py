@@ -24,6 +24,17 @@ def first():
 DEATH = "#ff927e"
 
 
+HP = {"low_hp": ("On low HP (≤20%)", "#ffc35e"), "full_hp": ("On full HP", BLUE)}
+
+
+def can_branch(node):
+    return node["kind"] == "preset" or (node["kind"] == "wait" and node["value"] > 0)
+
+
+def either_wait(node):
+    return node["kind"] == "wait" and bool(node.get("either") or node.get("death"))
+
+
 def path_order(nodes):
     """List reachable nodes. A respawn edge may return to an earlier step."""
     pending = ["start"]
@@ -36,6 +47,9 @@ def path_order(nodes):
             raise ValueError("A connection is missing.")
         order.append(k)
         node = nodes[k]
+        for edge in HP:
+            if node.get(edge):
+                pending.append(node[edge])
         if node.get("death"):
             pending.append(node["death"])
         if node["next"]:
@@ -84,10 +98,13 @@ class Studio(tk.Frame):
                         raise ValueError
                     if n["kind"] == "preset" and n["ref"] not in lib:
                         raise ValueError
+                    for edge in HP:
+                        if n.get(edge) and (n[edge] not in nodes or n[edge] == "start" or n["kind"] == "start"):
+                            raise ValueError
                     if n.get("death") and (
                         n["death"] == "start"
                         or n["death"] not in nodes
-                        or n["kind"] != "preset"
+                        or not can_branch(n)
                     ):
                         raise ValueError
                     if n["kind"] == "preset" and n["value"] == 0 and n["next"]:
@@ -195,6 +212,7 @@ class Studio(tk.Frame):
             lambda: self.insert({"kind": "wait", "value": 0}),
             DEATH,
         )
+        button(a, "+ Wait or death", self.add_either)
         self.loop_btn = button(a, "Path loops", self.loops)
         button(a, "Fit", self.fit)
         button(a, "Clear path", self.clear)
@@ -211,17 +229,19 @@ class Studio(tk.Frame):
         self.canvas.bind("<Button-3>", self.disconnect)
         a = row(right)
         self.caption = tk.Label(
-            a, bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", 10), anchor="w", width=19
+            a, bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", 10), anchor="w", width=12
         )
         self.caption.pack(side="left", padx=4)
         self.death_button = button(a, "On death ▾", self.death_menu)
         self.death_button.config(fg=DEATH)
+        self.hp_button = button(a, "HP ▾", self.hp_menu)
+        self.hp_button.config(fg=BLUE)
         button(a, "Edit", self.edit)
         button(a, "Unlink", self.unlink)
         button(a, "Remove", self.remove)
         tk.Label(
             right,
-            text="Green = finished    ·    Coral = respawn    ·    Drag a dot to connect    ·    Right-click to unlink",
+            text="Green = finished    ·    Coral = death    ·    Gold = HP ≤20%    ·    Blue = full HP",
             bg=PANEL,
             fg=DIM,
             font=("Segoe UI", 9),
@@ -303,6 +323,8 @@ class Studio(tk.Frame):
         self.info.config(text=text)
 
     def summary(self, d):
+        if d.get("hold") == 0:
+            return f"{self.key_name(d['key'])}  ·  Hold until death"
         if d.get("hold") and d.get("points") and d.get("ms") == 0:
             return f"{self.key_name(d['key'])}  ·  Glide hold {d['hold']:g} s"
         if d.get("hold"):
@@ -417,22 +439,69 @@ class Studio(tk.Frame):
         if n is not None:
             self.insert({"kind": "wait", "value": n})
 
-    def wait_value(self, value):
+    def add_either(self):
+        value = self.wait_value(10000, True)
+        if value is not None:
+            self.insert({"kind": "wait", "value": value, "either": True})
+            self.say(
+                "Green runs on either outcome. Connect coral for a separate death route."
+            )
+
+    def share_exit(self):
+        node = self.nodes[self.chosen]
+        if not node["value"]:
+            value = self.wait_value(10000, True)
+            if value is None:
+                return
+            node["value"] = value
+        node["either"] = True
+        node["death"] = None
+        self.save()
+        self.draw()
+        self.say("The timer and death now lead to the same next step.")
+
+    def wait_value(self, value, either=False):
         n = simpledialog.askfloat(
-            "Wait",
-            "Seconds to wait (0 waits for a Roblox death)",
+            "Wait or death" if either else "Wait",
+            "Seconds before timeout (death can end the wait early)"
+            if either
+            else "Seconds to wait (0 waits for a Roblox death)",
             initialvalue=value / 1000,
-            minvalue=0,
+            minvalue=0.001 if either else 0,
             maxvalue=86400,
             parent=self,
         )
         return None if n is None else (max(1, round(n * 1000)) if n else 0)
 
+    def hp_menu(self):
+        self.modal = False
+        menu = tk.Menu(self, tearoff=False, bg=FIELD, fg=TEXT)
+        node = self.nodes[self.chosen]
+        for edge, (title, color) in HP.items():
+            sub = tk.Menu(menu, tearoff=False, bg=FIELD, fg=TEXT)
+            sub.add_command(label="Disconnect" if node.get(edge) else "Off",
+                            command=lambda e=edge: self.action(lambda: self.unlink(e)))
+            for i, (k, n) in enumerate(self.nodes.items()):
+                if k in ("start", self.chosen):
+                    continue
+                label = (self.library[n["ref"]]["name"] if n["kind"] == "preset"
+                         else f"Wait {n['value']/1000:g} s" if n["value"] else "Wait for death")
+                sub.add_command(label=("✓ " if node.get(edge) == k else "") + f"{i}. {label}",
+                                command=lambda e=edge, dest=k: self.action(
+                                    lambda: self.connect(self.chosen, dest, e)))
+            presets = tk.Menu(sub, tearoff=False, bg=FIELD, fg=TEXT)
+            for ref, item in self.library.items():
+                presets.add_command(label=item["name"], command=lambda r=ref, e=edge:
+                    self.action(lambda: self.insert({"kind":"preset", "ref":r, "value":1}, e)))
+            sub.add_cascade(label="Insert preset", menu=presets)
+            menu.add_cascade(label=title, menu=sub, foreground=color)
+        menu.tk_popup(self.hp_button.winfo_rootx(), self.hp_button.winfo_rooty()+30)
+
     def death_menu(self):
         self.modal = False
         node = self.nodes[self.chosen]
-        if node["kind"] != "preset":
-            raise ValueError("Select a preset node first.")
+        if node["kind"] == "wait" and not node["value"]:
+            return self.action(self.share_exit)
         menu = tk.Menu(
             self,
             tearoff=False,
@@ -441,12 +510,18 @@ class Studio(tk.Frame):
             activebackground=GREEN,
             activeforeground=BG,
         )
-        menu.add_command(
-            label="Set passes…" if not node["value"] else "Repeat until death",
-            command=lambda: self.action(
-                self.edit if not node["value"] else self.until_death
-            ),
-        )
+        if node["kind"] == "wait":
+            menu.add_command(
+                label="Continue to next step on death",
+                command=lambda: self.action(self.share_exit),
+            )
+        else:
+            menu.add_command(
+                label="Set passes…" if not node["value"] else "Repeat until death",
+                command=lambda: self.action(
+                    self.edit if not node["value"] else self.until_death
+                ),
+            )
         menu.add_separator()
         menu.add_command(
             label="Stop on death",
@@ -464,7 +539,15 @@ class Studio(tk.Frame):
             )
             menu.add_command(
                 label=("✓ " if node.get("death") == k else "")
-                + ("Restart this preset" if k == self.chosen else "Go to " + label),
+                + (
+                    (
+                        "Restart timer"
+                        if node["kind"] == "wait"
+                        else "Restart this preset"
+                    )
+                    if k == self.chosen
+                    else "Go to " + label
+                ),
                 command=lambda k=k: self.action(
                     lambda: self.connect(self.chosen, k, "death")
                 ),
@@ -523,6 +606,8 @@ class Studio(tk.Frame):
         node.update(x=x, y=y, next=prev.get(edge))
         self.nodes[k] = node
         prev[edge] = k
+        if edge == "death":
+            prev.pop("either", None)
         self.chosen = k
         self.fit()
         self.save()
@@ -542,6 +627,9 @@ class Studio(tk.Frame):
             raise ValueError("Start is the beginning of every path.")
         n = self.nodes.pop(self.chosen)
         for p in self.nodes.values():
+            for edge in HP:
+                if p.get(edge) == self.chosen:
+                    p.pop(edge)
             if p.get("death") == self.chosen:
                 p["death"] = None
             if p["next"] == self.chosen:
@@ -555,7 +643,7 @@ class Studio(tk.Frame):
         if n["kind"] == "start":
             return self.loops()
         value = (
-            self.wait_value(n["value"])
+            self.wait_value(n["value"], either_wait(n))
             if n["kind"] == "wait"
             else simpledialog.askinteger(
                 "Preset node",
@@ -575,7 +663,10 @@ class Studio(tk.Frame):
 
     def unlink(self, edge=None):
         n = self.nodes[self.chosen]
-        n[edge or ("next" if n["next"] else "death")] = None
+        edge = edge or ("next" if n["next"] else "death")
+        if edge == "death":
+            n.pop("either", None)
+        n[edge] = None
         self.draw()
         self.save()
 
@@ -583,16 +674,29 @@ class Studio(tk.Frame):
         if (a == b and edge != "death") or b == "start":
             return
         n = self.nodes[a]
-        if edge == "death" or (n["kind"] == "preset" and not n["value"]):
-            if n["kind"] != "preset":
+        if edge in HP:
+            if a == "start" or b not in self.nodes:
                 return
-            if n["next"] == b:
+            n[edge] = b
+            self.draw()
+            self.save()
+            self.say(HP[edge][0] + " connected. The normal route is unchanged.")
+            return
+        if edge == "death" or (n["kind"] == "preset" and not n["value"]):
+            if not can_branch(n):
+                return
+            n.pop("either", None)
+            if n["kind"] == "preset" and n["next"] == b:
                 n["next"] = None
                 n["value"] = 0
             n["death"] = b
             self.save()
             self.draw()
-            self.say("Respawn linked. Edit sets passes. Zero repeats until death.")
+            self.say(
+                "Timer follows green. Death follows coral."
+                if n["kind"] == "wait"
+                else "Respawn linked. Edit sets passes. Zero repeats until death."
+            )
             return
         cur = b
         seen = set()
@@ -615,7 +719,7 @@ class Studio(tk.Frame):
         for k, n in reversed(list(self.nodes.items())):
             x, y = self.coords(n)
             a, b = (e.x - x) / self.scale, (e.y - y) / self.scale
-            if n["kind"] == "preset" and math.hypot(a - 156, b - 84) < 14:
+            if can_branch(n) and math.hypot(a - 156, b - 84) < 14:
                 return k, "death"
             if math.hypot(a - 156, b - 42) < 14 and (
                 n["kind"] != "preset" or n["value"]
@@ -711,26 +815,33 @@ class Studio(tk.Frame):
         c = self.canvas
         c.delete("all")
         z = self.scale
+        selected = self.nodes[self.chosen]
+        self.hp_button.config(state="disabled" if self.locked or self.chosen=="start" else "normal")
         self.death_button.config(
+            text="Add timeout…"
+            if selected["kind"] == "wait" and not selected["value"]
+            else "On death ▾",
             state="normal"
-            if not self.locked and self.nodes[self.chosen]["kind"] == "preset"
-            else "disabled"
+            if not self.locked and self.nodes[self.chosen]["kind"] != "start"
+            else "disabled",
         )
         self.loop_btn.config(text=f"Path loops   {self.repeat or '∞'}")
         for x in range(int(self.offset[0]) % 24, c.winfo_width(), 24):
             for y in range(int(self.offset[1]) % 24, c.winfo_height(), 24):
                 c.create_line(x, y, x + 2, y, fill="#323439")
         for k, n in self.nodes.items():
-            if n.get("death"):
+            for edge, dy, color in (("low_hp", 12, HP["low_hp"][1]), ("full_hp", 28, BLUE), ("death", 84, DEATH)):
+                if not n.get(edge):
+                    continue
                 x, y = self.coords(n)
-                a, b = self.coords(self.nodes[n["death"]])
+                a, b = self.coords(self.nodes[n[edge]])
                 x += 156 * z
-                y += 84 * z
-                b += 42 * z
+                y += dy * z
+                b += (42 if edge=="death" else dy) * z
                 if a > x:
                     route = [x, y, x + 26 * z, y, a - 26 * z, b, a, b]
                 else:
-                    under = max(y, b + 42 * z) + 30 * z
+                    under = max(y, b) + (110 - dy) * z
                     route = [
                         x,
                         y,
@@ -745,7 +856,7 @@ class Studio(tk.Frame):
                         a,
                         b,
                     ]
-                c.create_line(*route, smooth=True, width=2, fill=DEATH, arrow="last")
+                c.create_line(*route, smooth=True, width=2, fill=color, arrow="last")
             if not n["next"]:
                 continue
             x, y = self.coords(n)
@@ -788,9 +899,12 @@ class Studio(tk.Frame):
                 title = p["name"]
                 data = p["data"]
                 sub = self.summary(data)
-                if data.get("points") and not data.get("hold"):
+                if data.get("points") and data.get("hold") is None:
                     sub = f"{self.key_name(data['key'])}  ·  {len(data['points'])} pts  ·  {data['ms'] / 1000:g}s"
                 tag = f"PRESET    × {n['value']}" if n["value"] else "UNTIL DEATH"
+                if data.get("hold") == 0:
+                    tag = "HOLD UNTIL DEATH"
+                    sub = self.key_name(data["key"])
             elif kind == "wait" and not n["value"]:
                 title = "Wait for death"
                 sub = "No input"
@@ -798,8 +912,14 @@ class Studio(tk.Frame):
                 color = DEATH
             elif kind == "wait":
                 title = f"{n['value'] / 1000:g} seconds"
-                sub = "Pause input"
-                tag = "WAIT"
+                sub = (
+                    "Timer / death"
+                    if n.get("death")
+                    else "Same next step"
+                    if either_wait(n)
+                    else "Pause input"
+                )
+                tag = "WAIT OR DEATH" if either_wait(n) else "WAIT"
             else:
                 title = "Start"
                 sub = f"{len(self.nodes) - 1} steps"
@@ -833,7 +953,7 @@ class Studio(tk.Frame):
                 c.create_text(
                     x + 12 * z, y + dy * z, text=short, fill=col, anchor="w", font=font
                 )
-            if kind == "preset":
+            if can_branch(n):
                 cx, cy = x + 156 * z, y + 84 * z
                 c.create_oval(
                     cx - 6 * z,
@@ -853,7 +973,9 @@ class Studio(tk.Frame):
                     cy - 6 * z,
                     cx + 6 * z,
                     cy + 6 * z,
-                    fill=color if dx else BG,
+                    fill=(GREEN if kind == "wait" and n["value"] else color)
+                    if dx
+                    else BG,
                     outline=color,
                     width=2,
                 )

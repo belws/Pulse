@@ -11,3 +11,9 @@ Thumbs.db
 /studio.json.tmp
 /profiles/
 /settings.json.tmp
+/supervisor-check.json
+
+/ai-supervisor.json
+/ai-supervisor.json.tmp
+/*.bak
+/incidents.db*

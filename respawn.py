@@ -117,7 +117,7 @@ def game_window():
     return None
 
 
-def capture(hwnd):
+def capture(hwnd, corner=None, *, output=256):
     """Downsample the visible central square of the Roblox client into BGRA."""
     rect = RECT()
     origin = POINT()
@@ -133,20 +133,24 @@ def capture(hwnd):
         raise RuntimeError("Enlarge the Roblox window.")
     x = origin.x + (rect.right - size) // 2
     y = origin.y + (rect.bottom - size) // 2
+    if corner:
+        size = 256
+        x = origin.x + (rect.right - size if corner == "right" else 0)
+        y = origin.y
     screen = user.GetDC(None)
     dc = gdi.CreateCompatibleDC(screen)
-    bitmap = gdi.CreateCompatibleBitmap(screen, 256, 256)
+    bitmap = gdi.CreateCompatibleBitmap(screen, output, output)
     old = gdi.SelectObject(dc, bitmap)
     try:
         gdi.SetStretchBltMode(dc, 4)
-        ok = gdi.StretchBlt(dc, 0, 0, 256, 256, screen, x, y, size, size, 0xCC0020)
+        ok = gdi.StretchBlt(dc, 0, 0, output, output, screen, x, y, size, size, 0xCC0020)
         gdi.SelectObject(dc, old)
-        info = (c.c_uint * 10)(40, 256, (-256) & 0xFFFFFFFF, 1 | (32 << 16))
-        buf = c.create_string_buffer(256 * 256 * 4)
-        if not ok or gdi.GetDIBits(dc, bitmap, 0, 256, buf, info, 0) != 256:
+        info = (c.c_uint * 10)(40, output, (-output) & 0xFFFFFFFF, 1 | (32 << 16))
+        buf = c.create_string_buffer(output * output * 4)
+        if not ok or gdi.GetDIBits(dc, bitmap, 0, output, buf, info, 0) != output:
             raise RuntimeError("Could not capture Roblox.")
         frame = buf.raw
-        if not any(frame[i : i + 3] != bytes(3) for i in SAMPLES):
+        if not any(frame[i : i + 3] != bytes(3) for i in range(0, len(frame), 4 * 157)):
             raise RuntimeError("Empty frame. Try windowed Roblox.")
         return frame
     finally:
